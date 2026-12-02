@@ -220,6 +220,46 @@ namespace PicaVoxelPerf
             Assert.AreEqual(3, chunk.GetVoxel((6, 6, 6)).Value.Value, "the saved edit is there");
         }
 
+        [UnityTest]
+        public IEnumerator ANeighboursTreeDoesNotOverwriteAnEditedVoxel()
+        {
+            MakeCamera();
+            ManualPersister p = null;
+            var v = MakeVolume(go => p = go.AddComponent<ManualPersister>());
+            yield return WaitUntil(() => p.GenerationOf(0, 0, 0) >= 0 && v.GetChunk((0, 0, 0)) != null, 10f);
+            yield return Wait(1f);
+            Chunk chunk = v.GetChunk((0, 0, 0));
+            chunk.CompletePersistedLoad(p.GenerationOf(0, 0, 0), Edit(1, 1, 1, 0, 0));   // a saved removal at (1,1,1)
+            yield return WaitUntil(() => chunk.IsEditable, 3f);
+            Assert.IsNotNull(v.SetVoxelAtWorldPosition(CentreOf(chunk, v, 4, 4, 4), Stone, out _, out _));
+
+            int cs = v.ChunkSize;
+            v.WriteVoxelFromNeighbour((0, 0, 0), 4 + cs * (4 + cs * 4), 2, 99);   // over a block placed here
+            v.WriteVoxelFromNeighbour((0, 0, 0), 1 + cs * (1 + cs * 1), 2, 99);   // over a saved removal
+            v.WriteVoxelFromNeighbour((0, 0, 0), 9 + cs * (9 + cs * 9), 2, 99);   // over nothing anyone touched
+            Assert.AreEqual(5, chunk.GetVoxel((4, 4, 4)).Value.Value, "placed block kept");
+            Assert.AreEqual(0, chunk.GetVoxel((1, 1, 1)).Value.State, "saved removal kept");
+            Assert.AreEqual(99, chunk.GetVoxel((9, 9, 9)).Value.Value, "untouched voxel takes the write");
+        }
+
+        [UnityTest]
+        public IEnumerator EditsFromOtherPlayersGetTheDefaultColour()
+        {
+            MakeCamera();
+            ManualPersister p = null;
+            var v = MakeVolume(go => p = go.AddComponent<ManualPersister>());
+            yield return WaitUntil(() => p.GenerationOf(0, 0, 0) >= 0 && v.GetChunk((0, 0, 0)) != null, 10f);
+            yield return Wait(1f);
+            Chunk chunk = v.GetChunk((0, 0, 0));
+            chunk.CompletePersistedLoad(p.GenerationOf(0, 0, 0), null);
+            yield return WaitUntil(() => chunk.IsEditable, 3f);
+
+            // As the graph builds it: no colour given
+            v.SetVoxelByEditEvent(new VoxelEditEventArgs(v.Identifier, 0, 0, 0, 7, 7, 7, 2, 6, Vector3.zero));
+            Color32 c = chunk.GetVoxel((7, 7, 7)).Value.Color;
+            Assert.AreEqual(new Color32(255, 255, 255, 255), c);
+        }
+
         // BanterPersister, against a server on this machine //////////////////////////////
         class FakeServer : IDisposable
         {

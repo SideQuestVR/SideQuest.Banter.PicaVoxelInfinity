@@ -68,6 +68,8 @@ namespace PicaVoxel
         private float _persistTime = 0f;
 
         private Dictionary<(int x, int y, int z), Voxel> _changes = new();
+        // _changes is read from other threads too (WriteVoxelFromNeighbour), so it's only touched inside this
+        private readonly object _changesLock = new object();
 
         // Persisted edits handed over from another thread, applied on the main thread (see LoadChanges)
         // (completes: this is the persister's answer for the position, which unlocks editing, see LoadState)
@@ -207,7 +209,8 @@ namespace PicaVoxel
             updateColliderNextFrame = false;
             NeighbourWaitFrames = 0;
             _remeshAfter = 0f;
-            _changes.Clear();
+            lock (_changesLock)
+                _changes.Clear();
             _heldEdits.Clear();
             _loadState = (int)(!ReferenceEquals(_volume, null) && _volume.PersisterTracksLoads ? PersistedLoadState.Pending : PersistedLoadState.NotRequired);
             while (_pendingLoads.TryDequeue(out _)) { }
@@ -345,7 +348,8 @@ namespace PicaVoxel
             if(i<0 || i>=Voxels.Length) return null;
 
             Voxels[i] = newValue;
-            _changes[pos] = newValue;
+            lock (_changesLock)
+                _changes[pos] = newValue;
             if (persist)
             {
                 _persistTime = _volume.PersistenceInterval;
@@ -419,6 +423,13 @@ namespace PicaVoxel
                 written = _filled;
                 if (written)
                 {
+                    // A voxel someone edited (or whose edit was loaded) stays as they left it: a neighbour's tree
+                    // regenerating must not put its leaves back over a build, or take out a block that was placed
+                    bool edited;
+                    lock (_changesLock)
+                        edited = _changes.ContainsKey(PositionOf(index));
+                    if (edited)
+                        return;
                     Voxels[index].State = state;
                     Voxels[index].Value = value;
                 }
@@ -1167,7 +1178,10 @@ namespace PicaVoxel
             int cs = Volume.ChunkSize;
             if (e.VoxelX < 0 || e.VoxelY < 0 || e.VoxelZ < 0 || e.VoxelX >= cs || e.VoxelY >= cs || e.VoxelZ >= cs)
                 return;
-            var voxel = new Voxel { State = e.VoxelState, Value = e.VoxelValue, Color = e.VoxelColor };
+            // Edits shared between players don't carry the colour, which arrives as transparent black: a block
+            // takes the colour the generator gives (white), and an empty voxel is left as the generator leaves it
+            Color32 color = e.VoxelColor.a > 0f ? (Color32)e.VoxelColor : new Color32(255, 255, 255, 255);
+            var voxel = new Voxel { State = e.VoxelState, Value = e.VoxelValue, Color = color };
             bool ready = _dataReady && !_isGeneratingData;
             if (ready)
                 SetVoxel((e.VoxelX, e.VoxelY, e.VoxelZ), voxel, false);
@@ -1211,7 +1225,8 @@ namespace PicaVoxel
                             }
                             Voxel v = new Voxel(vbuff);
                             Voxels[x + Volume.ChunkSize * (y + Volume.ChunkSize * z)] = v;
-                            _changes[(x, y, z)] = v;
+                            lock (_changesLock)
+                                _changes[(x, y, z)] = v;
                         }
 
                     }
@@ -1237,12 +1252,15 @@ namespace PicaVoxel
             {
                 using (BinaryWriter bw = new BinaryWriter(ms))
                 {
-                    foreach(KeyValuePair<(int x, int y, int z), Voxel> change in _changes)
+                    lock (_changesLock)
                     {
-                        bw.Write(change.Key.x);
-                        bw.Write(change.Key.y);
-                        bw.Write(change.Key.z);
-                        bw.Write(change.Value.ToBytes());
+                        foreach (KeyValuePair<(int x, int y, int z), Voxel> change in _changes)
+                        {
+                            bw.Write(change.Key.x);
+                            bw.Write(change.Key.y);
+                            bw.Write(change.Key.z);
+                            bw.Write(change.Value.ToBytes());
+                        }
                     }
                     bw.Flush();
                 }
