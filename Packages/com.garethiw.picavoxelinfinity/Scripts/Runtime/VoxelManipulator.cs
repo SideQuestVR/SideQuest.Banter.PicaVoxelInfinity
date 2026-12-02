@@ -248,15 +248,17 @@ namespace PicaVoxel
             }
             
             Voxel? v = vol.SetVoxelAtWorldPosition(_hitInfo.point - (ray.direction * (0.1f*_lastVoxelSize)), new Voxel(){State = state, Value = VoxelValue, Color=VoxelColor}, out Chunk chunk, out (int x, int y, int z) pos);
+            if (v == null)
+                NotifyBlocked(chunk);
 
             if (v != null)
             {
                 VoxelEditEventArgs args = 
                 new VoxelEditEventArgs(
                     volumeId: _selectedVolume.Identifier,
-                    chunkX: _selectedChunk.Position.x,
-                    chunkY: _selectedChunk.Position.y,
-                    chunkZ: _selectedChunk.Position.z,
+                    chunkX: chunk.Position.x,
+                    chunkY: chunk.Position.y,
+                    chunkZ: chunk.Position.z,
                     voxelX: pos.x,
                     voxelY: pos.y,
                     voxelZ: pos.z,
@@ -282,16 +284,18 @@ namespace PicaVoxel
             Volume vol = VolumeRaycast(ray);
             if (!vol) return false;
 
-            Voxel? v = vol.SetVoxelAtWorldPosition(_hitInfo.point + (ray.direction *(0.1f*_lastVoxelSize)), new Voxel(){State = 0}, out Chunk chunk, out (int x, int y, int z) pos); ;
+            Voxel? v = vol.SetVoxelAtWorldPosition(_hitInfo.point + (ray.direction *(0.1f*_lastVoxelSize)), new Voxel(){State = 0}, out Chunk chunk, out (int x, int y, int z) pos);
+            if (v == null)
+                NotifyBlocked(chunk);
             
             if (v != null)
             {
                 VoxelEditEventArgs args = 
                     new VoxelEditEventArgs(
                         volumeId: _selectedVolume.Identifier,
-                        chunkX: _selectedChunk.Position.x,
-                        chunkY: _selectedChunk.Position.y,
-                        chunkZ: _selectedChunk.Position.z,
+                        chunkX: chunk.Position.x,
+                        chunkY: chunk.Position.y,
+                        chunkZ: chunk.Position.z,
                         voxelX: pos.x,
                         voxelY: pos.y,
                         voxelZ: pos.z,
@@ -305,6 +309,17 @@ namespace PicaVoxel
             }
             
             return v!=null;
+        }
+
+        /// <summary>Raised when an edit was refused because the chunk hasn't got its saved edits (yet): see Chunk.LoadState.</summary>
+        public event Action<Chunk> OnManipulatorEditBlocked;
+
+        private void NotifyBlocked(Chunk chunk)
+        {
+            if (chunk == null || chunk.IsEditable)
+                return;
+            OnManipulatorEditBlocked?.Invoke(chunk);
+            EventBus.Trigger("OnVoxelManipulatorEditBlocked", chunk.LoadState.ToString());
         }
 
         private Volume VolumeRaycast(Ray ray)

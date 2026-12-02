@@ -110,6 +110,8 @@ namespace PicaVoxel
 
         public bool IsDataReady => _voxelDataGenerator.IsReady;
         public bool IsPersisterReady => _voxelDataPersister.IsReady;
+        /// <summary>The persister reports each chunk's load, so chunks lock their editing until it arrives (see Chunk.LoadState).</summary>
+        public bool PersisterTracksLoads => _voxelDataPersister != null && _voxelDataPersister.TracksLoads;
 
         public string Identifier;
 
@@ -1136,6 +1138,10 @@ namespace PicaVoxel
 
             localPos -= chunk.transform.localPosition - (Vector3.one * ChunkSize * 0.5f * VoxelSize);
 
+            // Not until the chunk has the edits saved for it: see Chunk.LoadState
+            if (!chunk.IsEditable)
+                return null;
+
             pos = ((int)(localPos.x / (VoxelSize)), (int)(localPos.y / (VoxelSize)), (int)(localPos.z / (VoxelSize)));
             Voxel? v = chunk.SetVoxel(pos, newValue, persist);
 
@@ -1146,7 +1152,35 @@ namespace PicaVoxel
         {
             if (e.VolumeId != Identifier)
                 return;
-            GetChunk((e.ChunkX, e.ChunkY, e.ChunkZ))?.SetVoxelByEditEvent(e, persist);
+            Chunk chunk = GetChunk((e.ChunkX, e.ChunkY, e.ChunkZ));
+            if (chunk == null)
+                return;
+            if (persist)
+                chunk.SetVoxelByEditEvent(e, true);
+            else
+                chunk.ApplyRemoteEdit(e);
+        }
+
+        /// <summary>Saves edits still waiting for their persist interval, now.</summary>
+        public void FlushPersistence()
+        {
+            if (_voxelDataPersister == null || !_voxelDataPersister.IsReady)
+                return;
+            foreach (Chunk c in Chunks.Values)
+                if (c)
+                    c.FlushPersist();
+        }
+
+        // Taking the headset off or closing the app inside the persist interval would lose the last few edits
+        private void OnApplicationPause(bool paused)
+        {
+            if (paused)
+                FlushPersistence();
+        }
+
+        private void OnApplicationQuit()
+        {
+            FlushPersistence();
         }
 
         public bool LoadChunkChanges((int x, int y, int z) pos)

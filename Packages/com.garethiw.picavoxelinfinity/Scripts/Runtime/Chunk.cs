@@ -70,7 +70,12 @@ namespace PicaVoxel
         private Dictionary<(int x, int y, int z), Voxel> _changes = new();
 
         // Persisted edits handed over from another thread, applied on the main thread (see LoadChanges)
-        private readonly ConcurrentQueue<(int generation, byte[] data)> _pendingLoads = new();
+        // (completes: this is the persister's answer for the position, which unlocks editing, see LoadState)
+        private readonly ConcurrentQueue<(int generation, byte[] data, bool completes)> _pendingLoads = new();
+        // Edits other players made that this chunk couldn't take yet, or took before its saved edits were in (main thread)
+        private readonly List<(int index, Voxel voxel)> _heldEdits = new();
+        private const int MaxHeldEdits = 8192;
+        private volatile int _loadState;
         // Writes from other chunks' processors that arrived before this position was filled (see WriteVoxelFromNeighbour)
         private readonly ConcurrentQueue<(int generation, int index, byte state, byte value)> _deferredWrites = new();
         // This generation's voxels have been filled by the generator (guarded by _generationLock)
@@ -115,6 +120,31 @@ namespace PicaVoxel
         /////////////////////////////////////////////////////////////////
 
         private const MeshUpdateFlags UploadFlags = MeshUpdateFlags.DontRecalculateBounds | MeshUpdateFlags.DontValidateIndices;
+
+        /// <summary>Whether this chunk has the edits saved for its position (see <see cref="LoadState"/>).</summary>
+        public enum PersistedLoadState : byte
+        {
+            /// <summary>The persister doesn't report loads (or there isn't one): nothing to wait for.</summary>
+            NotRequired,
+            /// <summary>Waiting for the persister to hand over the saved edits.</summary>
+            Pending,
+            /// <summary>The persister couldn't get them (it keeps retrying); the chunk can't be edited meanwhile.</summary>
+            Failed,
+            /// <summary>The saved edits (or confirmation there are none) have been applied.</summary>
+            Loaded
+        }
+
+        /// <summary>
+        /// Where this chunk is with its saved edits. Editing is locked until they've arrived: saving a chunk writes all
+        /// of its edits over whatever is stored, so a chunk that missed what others built would erase it.
+        /// </summary>
+        public PersistedLoadState LoadState => (PersistedLoadState)_loadState;
+
+        /// <summary>False while the chunk is waiting for (or failed to get) its saved edits: local edits are refused.</summary>
+        public bool IsEditable => _loadState == (int)PersistedLoadState.NotRequired || _loadState == (int)PersistedLoadState.Loaded;
+
+        /// <summary>Changes whenever the chunk is moved to a new position; persisters use it to drop answers for old ones.</summary>
+        public int Generation => _generation;
 
         public void Initialize((int, int, int) pos, Volume parentVolume)
         {
@@ -178,6 +208,8 @@ namespace PicaVoxel
             NeighbourWaitFrames = 0;
             _remeshAfter = 0f;
             _changes.Clear();
+            _heldEdits.Clear();
+            _loadState = (int)(!ReferenceEquals(_volume, null) && _volume.PersisterTracksLoads ? PersistedLoadState.Pending : PersistedLoadState.NotRequired);
             while (_pendingLoads.TryDequeue(out _)) { }
             while (_deferredWrites.TryDequeue(out _)) { }
             Interlocked.Exchange(ref _pendingLoadCount, 0);
@@ -262,8 +294,10 @@ namespace PicaVoxel
                 }
                 //Debug.Log($"Chunk {pos.x},{pos.y},{pos.z} is finished data gen");
 
-                // May hand back persisted edits (applied on the main thread, see LoadChanges)
-                volume.LoadChunkChanges(pos);
+                // May hand back persisted edits (applied on the main thread, see LoadChanges). A persister that reports
+                // loads answers later with CompletePersistedLoad; one that couldn't take the request leaves it locked.
+                if (!volume.LoadChunkChanges(pos) && _loadState == (int)PersistedLoadState.Pending)
+                    _loadState = (int)PersistedLoadState.Failed;
 
                 lock (_generationLock)
                 {
@@ -451,9 +485,21 @@ namespace PicaVoxel
                 while (_pendingLoads.TryDequeue(out var load))
                 {
                     Interlocked.Decrement(ref _pendingLoadCount);
-                    if (load.generation == _generation)
+                    if (load.generation != _generation)
+                        continue;
+                    if (load.data != null)
                         ApplyChanges(load.data);
+                    if (load.completes)
+                        _loadState = (int)PersistedLoadState.Loaded;
                 }
+            }
+
+            // What other players did meanwhile goes back over what was just loaded
+            if (_heldEdits.Count > 0 && _dataReady && !_isGeneratingData && IsEditable)
+            {
+                foreach (var (index, voxel) in _heldEdits)
+                    SetVoxel(PositionOf(index), voxel, false);
+                _heldEdits.Clear();
             }
 
             if (_externalChange && !_isGeneratingData)
@@ -1081,11 +1127,63 @@ namespace PicaVoxel
                 return;
             if (!Volume.IsMainThread)
             {
-                _pendingLoads.Enqueue((_generation, data));
+                _pendingLoads.Enqueue((_generation, data, false));
                 Interlocked.Increment(ref _pendingLoadCount);
                 return;
             }
             ApplyChanges(data);
+        }
+
+        /// <summary>
+        /// A persister that reports loads calls this, from any thread, with the edits saved for this position (null when
+        /// there are none) once it has really got them. It unlocks editing. <paramref name="generation"/> is
+        /// <see cref="Generation"/> as it was when the load was asked for; answers for a position the chunk has left are ignored.
+        /// </summary>
+        public void CompletePersistedLoad(int generation, byte[] data)
+        {
+            _pendingLoads.Enqueue((generation, data, true));
+            Interlocked.Increment(ref _pendingLoadCount);
+        }
+
+        /// <summary>A persister that reports loads calls this when it couldn't get the saved edits; it should try again.</summary>
+        public void FailPersistedLoad(int generation)
+        {
+            if (generation == _generation && _loadState == (int)PersistedLoadState.Pending)
+                _loadState = (int)PersistedLoadState.Failed;
+        }
+
+        private (int x, int y, int z) PositionOf(int index)
+        {
+            int cs = Volume.ChunkSize;
+            return (index % cs, index / cs % cs, index / (cs * cs));
+        }
+
+        /// <summary>
+        /// Applies an edit another player made. It is shown straight away when the chunk has its voxels, and kept to be
+        /// put back after the chunk's saved edits arrive, which would otherwise overwrite it.
+        /// </summary>
+        internal void ApplyRemoteEdit(VoxelEditEventArgs e)
+        {
+            int cs = Volume.ChunkSize;
+            if (e.VoxelX < 0 || e.VoxelY < 0 || e.VoxelZ < 0 || e.VoxelX >= cs || e.VoxelY >= cs || e.VoxelZ >= cs)
+                return;
+            var voxel = new Voxel { State = e.VoxelState, Value = e.VoxelValue, Color = e.VoxelColor };
+            bool ready = _dataReady && !_isGeneratingData;
+            if (ready)
+                SetVoxel((e.VoxelX, e.VoxelY, e.VoxelZ), voxel, false);
+            if (!ready || !IsEditable)
+            {
+                if (_heldEdits.Count >= MaxHeldEdits)
+                    _heldEdits.RemoveAt(0);
+                _heldEdits.Add((e.VoxelX + cs * (e.VoxelY + cs * e.VoxelZ), voxel));
+            }
+        }
+
+        /// <summary>Saves any edits waiting for the next persist, now (the app is pausing or closing).</summary>
+        internal void FlushPersist()
+        {
+            if (_changes.Count > 0 && _persistTime > 0f && SaveChanges())
+                _persistTime = 0f;
         }
 
         private void ApplyChanges(byte[] data)
@@ -1105,6 +1203,12 @@ namespace PicaVoxel
                         int l = ms.Read(vbuff, 0, Voxel.BYTE_SIZE);
                         if (l == Voxel.BYTE_SIZE)
                         {
+                            // (A bad coordinate would land on another voxel, or throw)
+                            if ((uint)x >= (uint)Volume.ChunkSize || (uint)y >= (uint)Volume.ChunkSize || (uint)z >= (uint)Volume.ChunkSize)
+                            {
+                                Debug.LogWarning($"Chunk {Position}: ignored a saved edit at ({x},{y},{z})");
+                                continue;
+                            }
                             Voxel v = new Voxel(vbuff);
                             Voxels[x + Volume.ChunkSize * (y + Volume.ChunkSize * z)] = v;
                             _changes[(x, y, z)] = v;
@@ -1123,6 +1227,9 @@ namespace PicaVoxel
         private bool SaveChanges()
         {
             if (!_volume.IsPersisterReady)
+                return false;
+            // Without the saved edits this would overwrite them with only what this client knows
+            if (!IsEditable)
                 return false;
 
             byte[] outbytes;
