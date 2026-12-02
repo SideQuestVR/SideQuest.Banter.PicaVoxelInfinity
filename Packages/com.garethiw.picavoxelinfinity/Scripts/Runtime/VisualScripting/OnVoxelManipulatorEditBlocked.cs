@@ -9,7 +9,7 @@ namespace PicaVoxel.VisualScripting
     /// </summary>
     [UnitTitle("On Voxel Manipulator Edit Blocked")]
     [UnitShortTitle("On Voxel Manipulator Edit Blocked")]
-    [UnitCategory("Events\PicaVoxel")]
+    [UnitCategory("Events\\PicaVoxel")]
     public class OnVoxelManipulatorEditBlocked : EventUnit<string>
     {
         [DoNotSerialize]
